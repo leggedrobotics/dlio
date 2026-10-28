@@ -1,0 +1,14 @@
+<launch>
+  <arg name="input_rosbag_path"/>
+  <arg name="output_rosbag_folder_path" default="$(find direct_lidar_inertial_odometry)/data"/>
+  <arg name="rviz" default="true"/>
+  <include file="$(find direct_lidar_inertial_odometry)/launch/dlio_replay_common.launch">
+    <arg name="input_rosbag_path" value="$(arg input_rosbag_path)"/>
+    <arg name="output_rosbag_folder_path" value="$(arg output_rosbag_folder_path)"/>
+    <arg name="pointcloud_topic" value="/gt_box/hesai/points"/>
+    <arg name="imu_topic" value="/zed2i/zed_node/imu/data"/>
+    <arg name="imu_rate" value="400"/>
+    <arg name="publish_replay" value="true"/>
+    <arg name="rviz" value="$(arg rviz)"/>
+  </include>
+</launch>

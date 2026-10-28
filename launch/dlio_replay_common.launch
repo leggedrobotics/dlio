@@ -1,7 +1,7 @@
 <launch>
 
   <!-- To disable all the effect of rosbag reading, set this as "" -->
-  <arg name="input_rosbag_path" default="$(find direct_lidar_inertial_odometry)/data/merged_for_dlio.bag"/>
+  <arg name="input_rosbag_path" default="" doc="Input bag; empty selects live subscription"/>
 
   <!-- If left empty, default is used. -->
   <arg name="output_rosbag_folder_path" default="$(find direct_lidar_inertial_odometry)/data"/>
@@ -18,6 +18,9 @@
   <!-- <arg name="pointcloud_topic" default="/boxi/livox/points"/> -->
 
   <arg name="imu_topic" default="/boxi/cpt7/imu"/>
+
+  <arg name="publish_replay" default="false"/>
+  <arg name="imu_rate" default="500" doc="Fallback for live input; bag replay derives the IMU rate"/>
 
   <!-- Time offset to IMU for abliations , in micro seconds -->
   <arg name="abliation_time_offset" default="0.0"/>
@@ -64,6 +67,9 @@
     <!-- Load parameters -->
     <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/dlio_replay_common.yaml" command="load"/>
     <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/params_replay_common.yaml" command="load"/>
+
+    <param name="dlio/enabling_publishing" value="$(arg publish_replay)"/>
+    <param name="dlio/imu/rate" value="$(arg imu_rate)"/>
 
     <!-- Set input for rosbag based reading -->
     <param name="input_rosbag_path" value="$(arg input_rosbag_path)"/>
@@ -116,5 +122,5 @@
   <node pkg="rviz" type="rviz" name="dlio_rviz" args="-d $(find direct_lidar_inertial_odometry)/launch/dlio.rviz" if="$(arg rviz)"/>
   
     <!-- Rosbag play -->
-  <node pkg="rosbag" type="play" name="player" output="screen" launch-prefix="bash -c 'sleep $(arg play_start_delay); $0 $@' xterm -bg lightblue -fg darkslategrey -bd plum -bw 10 -geometry 80x40-50+250 -fn -sony-fixed-medium-r-normal--24-170-100-100-c-120-iso8859-1 -e " args="--clock -r 1 -s 0 -d 1 $(arg input_rosbag_path)"/>
+  <node if="$(eval arg('input_rosbag_path') != '')" pkg="rosbag" type="play" name="player" output="screen" launch-prefix="bash -c 'sleep $(arg play_start_delay); exec &quot;$0&quot; &quot;$@&quot;' xterm -bg lightblue -fg darkslategrey -bd plum -bw 10 -geometry 80x40-50+250 -fn -sony-fixed-medium-r-normal--24-170-100-100-c-120-iso8859-1 -e " args="--clock -r 1 -s 0 -d 1 '$(arg input_rosbag_path)'"/>
 </launch>
