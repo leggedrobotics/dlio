@@ -14,12 +14,12 @@
   <!-- Input topics. Is rosbag is provided, frame names / calibration / rates will be read automatically. -->
 
   <!-- Options -->
-  <arg name="pointcloud_topic" default="/boxi/livox/points"/> 
-  <!-- <arg name="pointcloud_topic" default="/boxi/livox/points"/> -->
+  <arg name="pointcloud_topic" default="/boxi/hesai/points"/>
+  <!-- <arg name="pointcloud_topic" default="/boxi/livox/points /boxi/hesai/points    /anymal/velodyne/points"/> -->
 
   <arg name="imu_topic" default="/boxi/cpt7/imu"/>
 
-  <arg name="publish_replay" default="false"/>
+  <arg name="publish_replay" default="true"/>
   <arg name="imu_rate" default="500" doc="Fallback for live input; bag replay derives the IMU rate"/>
 
   <!-- Time offset to IMU for abliations , in micro seconds -->
@@ -34,14 +34,14 @@
   <arg name="gravity" default="9.80665"/>
 
   <!-- Options -->
-  <!-- 
+  <!--
   <arg name="imu_topic" default="/sensors/imu /gt_box/cpt7/offline_from_novatel_logs/imu"/>
   <arg name="imu_topic" default="/gt_box/alphasense_driver_node/imu"/>
   <arg name="imu_topic" default="/gt_box/ap20/imu"/>
   <arg name="imu_topic" default="/gt_box/livox/imu_si_compliant"/>
   <arg name="imu_topic" default="/gt_box/adis16475_node/imu"/>
   <arg name="imu_topic" default="/gt_box/zed2i/zed_node/imu/data"/>
-  <arg name="imu_topic" default="/sensors/imu"/> 
+  <arg name="imu_topic" default="/sensors/imu"/>
   <arg name="imu_topic" default="/gt_box/livox/imu"/>
   -->
 
@@ -79,7 +79,7 @@
     <param name="imu_topic" value="$(arg imu_topic)"/>
     <param name="enable_map_generation" value="$(arg enable_map_generation)"/>
     <param name="abliation_time_offset" value="$(arg abliation_time_offset)"/>
-    
+
     <param name="abliation_translation_offset" value="$(arg abliation_translation_offset)"/>
     <param name="abliation_translation_axis" value="$(arg abliation_translation_axis)"/>
 
@@ -120,7 +120,7 @@
 
   <!-- RViz -->
   <node pkg="rviz" type="rviz" name="dlio_rviz" args="-d $(find direct_lidar_inertial_odometry)/launch/dlio.rviz" if="$(arg rviz)"/>
-  
+
     <!-- Rosbag play -->
-  <node if="$(eval arg('input_rosbag_path') != '')" pkg="rosbag" type="play" name="player" output="screen" launch-prefix="bash -c 'sleep $(arg play_start_delay); exec &quot;$0&quot; &quot;$@&quot;' xterm -bg lightblue -fg darkslategrey -bd plum -bw 10 -geometry 80x40-50+250 -fn -sony-fixed-medium-r-normal--24-170-100-100-c-120-iso8859-1 -e " args="--clock -r 1 -s 0 -d 1 '$(arg input_rosbag_path)'"/>
+  <node if="$(eval arg('input_rosbag_path') != '')" pkg="rosbag" type="play" name="player" output="screen" launch-prefix="bash -c 'sleep $(arg play_start_delay); exec &quot;$0&quot; &quot;$@&quot;' xterm -bg lightblue -fg darkslategrey -bd plum -bw 10 -geometry 80x40-50+250 -fn -sony-fixed-medium-r-normal--24-170-100-100-c-120-iso8859-1 -e " args="--clock -r 1 -s 0 -d 1 /tf:=/tf_old '$(arg input_rosbag_path)'"/>
 </launch>
