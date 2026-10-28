@@ -33,7 +33,9 @@ dlio:
     computeTimeOffset: false
 
     imu:
-      approximateGravity: false
+      # Align the initial attitude before estimating bias; replay bags can start
+      # with the LiDAR frame tilted or inverted relative to gravity.
+      approximateGravity: true
       calibration:
         gyro: true
         accel: true
