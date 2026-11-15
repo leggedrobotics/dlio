@@ -26,11 +26,8 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle) {
   this->deskew_status = false;
   this->deskew_size = 0;
 
-  this->lidar_sub = this->nh.subscribe("pointcloud", 1000,
-      &dlio::OdomNode::callbackPointCloud, this, ros::TransportHints().tcpNoDelay());
-      
-  this->imu_sub = this->nh.subscribe("imu", 500,
-      &dlio::OdomNode::callbackImu, this, ros::TransportHints().tcpNoDelay());
+  // The input subscriptions are made in start(), once the replay bag has been read (IMU calibration, extrinsics):
+  // a replay that starts when the node has subscribed then never meets a half-initialized node.
 
   this->registration_odom_pub     = this->nh.advertise<nav_msgs::Odometry>("lidar_map_odometry", 10, true);
   this->odom_pub     = this->nh.advertise<nav_msgs::Odometry>("lidar_odometry", 10, true);
@@ -801,6 +798,12 @@ void dlio::OdomNode::start() {
 
   // Get data from provided input bag.
   getBagData();
+
+  this->lidar_sub = this->nh.subscribe("pointcloud", 1000,
+      &dlio::OdomNode::callbackPointCloud, this, ros::TransportHints().tcpNoDelay());
+
+  this->imu_sub = this->nh.subscribe("imu", 500,
+      &dlio::OdomNode::callbackImu, this, ros::TransportHints().tcpNoDelay());
 
   if (!this->verbose) {
     return;
