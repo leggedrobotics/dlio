@@ -68,6 +68,9 @@
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
+#include <atomic>  // GrandTour: concurrent tree build
+#include <future>
+#include <mutex>
 
 /** Library version: 0xMmP (M=Major,m=minor,P=patch) */
 #define NANOFLANN_VERSION 0x142
@@ -84,6 +87,15 @@
 
 namespace nanoflann
 {
+/** GrandTour: number of threads KDTreeSingleIndexAdaptor::buildIndex() may use (1, the default: the original serial
+ * build). The concurrent build makes the same tree: a node's two subtrees cover disjoint index ranges and are built by
+ * the same code, only the nodes' allocation from the pool is serialized. Set once at start (DLIO offline). */
+inline std::atomic<unsigned int>& kdtree_build_threads()
+{
+    static std::atomic<unsigned int> n{1};
+    return n;
+}
+
 /** @addtogroup nanoflann_grp nanoflann C++ library for ANN
  *  @{ */
 
@@ -1081,6 +1093,91 @@ class KDTreeBaseClass
         return node;
     }
 
+    /** GrandTour: divideTree with the left subtree of large nodes built on another thread (at most
+     * kdtree_build_threads() threads in all). The tree equals divideTree's: same splits, same index order. */
+    NodePtr divideTreeConcurrent(
+        Derived& obj, const Offset left, const Offset right, BoundingBox& bbox,
+        std::atomic<unsigned int>& thread_count, std::mutex& mutex)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        NodePtr node = obj.pool.template allocate<Node>();  // allocate memory
+        lock.unlock();
+
+        /* If too few exemplars remain, then make this a leaf node. */
+        if ((right - left) <= static_cast<Offset>(obj.m_leaf_max_size))
+        {
+            node->child1 = node->child2 = nullptr; /* Mark as leaf node. */
+            node->node_type.lr.left     = left;
+            node->node_type.lr.right    = right;
+
+            // compute bounding-box of leaf points
+            for (Dimension i = 0; i < (DIM > 0 ? DIM : obj.dim); ++i)
+            {
+                bbox[i].low  = dataset_get(obj, obj.vAcc[left], i);
+                bbox[i].high = dataset_get(obj, obj.vAcc[left], i);
+            }
+            for (Offset k = left + 1; k < right; ++k)
+            {
+                for (Dimension i = 0; i < (DIM > 0 ? DIM : obj.dim); ++i)
+                {
+                    if (bbox[i].low > dataset_get(obj, obj.vAcc[k], i))
+                        bbox[i].low = dataset_get(obj, obj.vAcc[k], i);
+                    if (bbox[i].high < dataset_get(obj, obj.vAcc[k], i))
+                        bbox[i].high = dataset_get(obj, obj.vAcc[k], i);
+                }
+            }
+        }
+        else
+        {
+            Offset       idx;
+            Dimension    cutfeat;
+            DistanceType cutval;
+            middleSplit_(obj, left, right - left, idx, cutfeat, cutval, bbox);
+
+            node->node_type.sub.divfeat = cutfeat;
+
+            BoundingBox left_bbox(bbox);
+            left_bbox[cutfeat].high = cutval;
+            BoundingBox right_bbox(bbox);
+            right_bbox[cutfeat].low = cutval;
+
+            std::future<NodePtr> left_future;
+            const unsigned int   limit = kdtree_build_threads().load();
+            if (idx >= 16384 && thread_count.fetch_add(1) + 1 < limit)
+            {
+                left_future = std::async(
+                    std::launch::async, [this, &obj, left, idx, &left_bbox, &thread_count, &mutex]() {
+                        return this->divideTreeConcurrent(
+                            obj, left, left + idx, left_bbox, thread_count, mutex);
+                    });
+            }
+            else
+            {
+                if (idx >= 16384) thread_count.fetch_sub(1);
+                node->child1 = this->divideTreeConcurrent(
+                    obj, left, left + idx, left_bbox, thread_count, mutex);
+            }
+            node->child2 = this->divideTreeConcurrent(
+                obj, left + idx, right, right_bbox, thread_count, mutex);
+            if (left_future.valid())
+            {
+                node->child1 = left_future.get();
+                thread_count.fetch_sub(1);
+            }
+
+            node->node_type.sub.divlow  = left_bbox[cutfeat].high;
+            node->node_type.sub.divhigh = right_bbox[cutfeat].low;
+
+            for (Dimension i = 0; i < (DIM > 0 ? DIM : obj.dim); ++i)
+            {
+                bbox[i].low  = std::min(left_bbox[i].low, right_bbox[i].low);
+                bbox[i].high = std::max(left_bbox[i].high, right_bbox[i].high);
+            }
+        }
+
+        return node;
+    }
+
     void middleSplit_(
         Derived& obj, Offset ind, Size count, Offset& index, Dimension& cutfeat,
         DistanceType& cutval, const BoundingBox& bbox)
@@ -1411,9 +1508,20 @@ class KDTreeSingleIndexAdaptor
         BaseClassRef::m_size_at_index_build = BaseClassRef::m_size;
         if (BaseClassRef::m_size == 0) return;
         computeBoundingBox(BaseClassRef::root_bbox);
-        BaseClassRef::root_node = this->divideTree(
-            *this, 0, BaseClassRef::m_size,
-            BaseClassRef::root_bbox);  // construct the tree
+        if (kdtree_build_threads().load() > 1)
+        {
+            std::atomic<unsigned int> thread_count(0u);
+            std::mutex                mutex;
+            BaseClassRef::root_node = this->divideTreeConcurrent(
+                *this, 0, BaseClassRef::m_size, BaseClassRef::root_bbox,
+                thread_count, mutex);  // construct the tree (GrandTour: concurrently)
+        }
+        else
+        {
+            BaseClassRef::root_node = this->divideTree(
+                *this, 0, BaseClassRef::m_size,
+                BaseClassRef::root_bbox);  // construct the tree
+        }
     }
 
     /** \name Query methods

@@ -12,6 +12,8 @@
 
 #include "dlio/dlio.h"
 
+#include <functional>
+
 class dlio::OdomNode {
 
 public:
@@ -21,10 +23,57 @@ public:
 
   void start();
 
+  // Offline mode (param ~offline, default false; live behaviour is unchanged when false). The caller
+  // (dlio_offline_node) feeds the input bag's IMU and lidar messages in recording order -- the order rosbag play
+  // publishes them -- and every scan is processed to completion before the next message: its wait for IMU data is
+  // served from the bag, its metrics are computed inline and it registers against the submap built from the scans
+  // before it. That is what the live node does when it keeps up, made independent of the machine's load.
+  struct OfflineEndOfData {};  // thrown when a scan needs IMU data beyond the end of the bag (live: waits until shutdown)
+  void offlineImu(const sensor_msgs::Imu::ConstPtr& imu);
+  void offlineCloud(const sensor_msgs::PointCloud2ConstPtr& pc);
+  void setImuFeeder(std::function<bool(double)> feeder) { this->imu_feeder_ = std::move(feeder); }
+  bool offlineFinished() const { return this->offline_finished_; }
+  bool isOffline() const { return this->offline_; }
+  double latestImuStamp();
+  // Offline: where the time went since the last call (ms per scan or per build), then reset; for the progress line
+  std::string offlineTimes();
+
 private:
+
+  bool offline_ = false;
+  bool offline_finished_ = false;
+  std::exception_ptr offline_build_error_;  // an exception of the offline submap build, rethrown by the scan waiting
+  struct OfflineTimes { double scan = 0, wait = 0, hulls = 0, concat = 0, kdtree = 0; long scans = 0, builds = 0; };
+  OfflineTimes offline_times_;
+  std::mutex offline_times_mutex_;
+  int offline_build_threads_ = 8;     // ~offline_build_threads: threads for the submap's concatenation and kd-tree
+  // ~offline_submap_lag: the submap built after scan k is used from scan k + lag on (waited for then, not used before),
+  // and the next build starts after that scan, as the live node does when its builds take that long. 1: every scan
+  // uses the submap of the scan before it. Any lag gives the same result in every run.
+  int offline_submap_lag_ = 1;
+  long offline_scan_ = 0;                  // scans that reached registration
+  long offline_build_scan_ = 0;            // the scan after which the pending build started
+  bool offline_submap_due_ = true;         // getNextPose: use the new submap at this scan
+  size_t offline_build_keyframes_ = 0;     // keyframes the pending build covers
+  float offline_build_alpha_ = 0.f;        // concave-hull alpha of the pending build (setAdaptiveParams at its start)
+  bool offline_compact_ = true;       // ~offline_compact_covariances: keep keyframe covariances as 3x3 blocks
+  // Offline: keyframe covariances in the map frame as their 3x3 blocks (their 4th row and column are zero), 72 instead
+  // of 128 bytes a point; expanded again when the submap is built.
+  std::vector<std::shared_ptr<const std::vector<Eigen::Matrix3d>>> keyframe_normals3;
+  // Offline: keyframe clouds in the map frame as x, y, z, w only (what the submap's registration and kd-tree read),
+  // 16 instead of 48 bytes a point; not kept when map generation needs the full keyframes.
+  struct OfflineKeyframePoints {
+    std::vector<std::array<float, 4>> xyzw;
+    std::uint64_t stamp = 0;
+    bool is_dense = true;
+  };
+  std::vector<std::shared_ptr<const OfflineKeyframePoints>> keyframe_points4;
+  std::shared_ptr<const std::vector<std::array<float, 4>>> offline_submap_xyzw_;  // the submap's points for its kd-tree
+  std::function<bool(double)> imu_feeder_;
 
   struct State;
   struct ImuMeas;
+  void offlineBuild(State vehicle_state);   // buildKeyframesAndSubmap, its exception kept for the scan
 
   void getParams();
 

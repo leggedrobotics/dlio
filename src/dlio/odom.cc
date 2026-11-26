@@ -12,6 +12,13 @@
 
 #include "dlio/odom.h"
 
+namespace {
+double offline_clock() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+
 dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle) {
 
   this->getParams();
@@ -222,8 +229,16 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle) {
 
 dlio::OdomNode::~OdomNode() {
 
+  if (this->offline_ && this->submap_future.valid()) {
+    this->submap_future.wait();  // offline: the last scan's submap build still runs; it uses the members below
+  }
+
   if (this->save_replayed_topics_to_rosbag_){
     this->outputBag.close();
+  }
+
+  if (this->offline_) {
+    return;  // offline: the caller ends the process
   }
 
   ros::shutdown();
@@ -683,6 +698,14 @@ void dlio::OdomNode::getParams() {
   // Submap
   ros::param::param<int>("~dlio/odom/submap/keyframe/knn", this->submap_knn_, 10);
   ros::param::param<int>("~dlio/odom/submap/keyframe/kcv", this->submap_kcv_, 10);
+  ros::param::param<bool>("~offline", this->offline_, false);
+  ros::param::param<int>("~offline_build_threads", this->offline_build_threads_, 8);
+  ros::param::param<int>("~offline_submap_lag", this->offline_submap_lag_, 1);
+  this->offline_submap_lag_ = std::max(1, this->offline_submap_lag_);
+  ros::param::param<bool>("~offline_compact_covariances", this->offline_compact_, true);
+  if (this->offline_ && this->offline_build_threads_ > 1) {
+    nanoflann::kdtree_build_threads() = this->offline_build_threads_;
+  }
   ros::param::param<int>("~dlio/odom/submap/keyframe/kcc", this->submap_kcc_, 10);
 
   // Dense map resolution
@@ -798,6 +821,12 @@ void dlio::OdomNode::start() {
 
   // Get data from provided input bag.
   getBagData();
+
+  if (this->offline_) {
+    // offline: the messages come from the caller (offlineImu / offlineCloud), not from subscriptions
+    std::cout << "\033[92m" << "DLIO offline: messages are read from the bag in recording order" << "\033[0m" << std::endl;
+    return;
+  }
 
   this->lidar_sub = this->nh.subscribe("pointcloud", 1000,
       &dlio::OdomNode::callbackPointCloud, this, ros::TransportHints().tcpNoDelay());
@@ -1070,6 +1099,23 @@ void dlio::OdomNode::publishCloud(pcl::PointCloud<PointType>::ConstPtr published
 
   sensor_msgs::PointCloud2 deskewed_original_ros;
   pcl::toROSMsg(*dekewed_original_, deskewed_original_ros);
+  if (this->offline_) {
+    // Offline: the bytes between the declared fields (alignment padding, uninitialised memory) are zero, so the bag
+    // written is the same byte for byte in every run.
+    auto bytes = [](uint8_t datatype) -> size_t {  // sensor_msgs::PointField datatypes
+      return datatype <= 2 ? 1 : datatype <= 4 ? 2 : datatype <= 7 ? 4 : 8;
+    };
+    std::vector<bool> declared(deskewed_original_ros.point_step, false);
+    for (const auto& field : deskewed_original_ros.fields) {
+      const size_t size = bytes(field.datatype) * std::max<uint32_t>(field.count, 1);
+      for (size_t b = field.offset; b < std::min<size_t>(field.offset + size, declared.size()); ++b) { declared[b] = true; }
+    }
+    for (size_t at = 0; at + deskewed_original_ros.point_step <= deskewed_original_ros.data.size(); at += deskewed_original_ros.point_step) {
+      for (size_t b = 0; b < declared.size(); ++b) {
+        if (!declared[b]) { deskewed_original_ros.data[at + b] = 0; }
+      }
+    }
+  }
   deskewed_original_ros.header.stamp = this->scan_header_stamp;
   deskewed_original_ros.header.frame_id = this->lidar_frame;
 
@@ -1126,6 +1172,20 @@ void dlio::OdomNode::getScanFromROS(const sensor_msgs::PointCloud2ConstPtr& pc) 
 
   pcl::PointCloud<PointType>::Ptr original_scan_ (boost::make_shared<pcl::PointCloud<PointType>>());
   pcl::fromROSMsg(*pc, *original_scan_);
+
+  if (this->offline_) {
+    // Offline: fields the message does not have (e.g. tag and line of a Hesai scan) are zero instead of whatever the
+    // memory held, so the deskewed clouds written are the same in every run. Not read by the odometry.
+    bool has_tag = false, has_line = false;
+    for (const auto& field : pc->fields) {
+      has_tag = has_tag || field.name == "tag";
+      has_line = has_line || field.name == "line";
+    }
+    for (auto& point : original_scan_->points) {
+      if (!has_tag) { point.tag = 0; }
+      if (!has_line) { point.line = 0; }
+    }
+  }
 
   // Remove NaNs
   std::vector<int> idx;
@@ -1349,6 +1409,8 @@ void dlio::OdomNode::initializeInputTarget() {
   this->keyframes.push_back(std::make_pair(std::make_pair(this->lidarPose.p, this->lidarPose.q), this->current_scan));
   this->keyframe_timestamps.push_back(this->scan_header_stamp);
   this->keyframe_normals.push_back(this->gicp.getSourceCovariances());
+    this->keyframe_normals3.push_back(nullptr);
+    this->keyframe_points4.push_back(nullptr);
   this->keyframe_transformations.push_back(this->T_corr);
 
 }
@@ -1369,6 +1431,7 @@ void dlio::OdomNode::initializeDLIO() {
   std::cout << std::endl << " DLIO initialized!" << std::endl;
 
 }
+
 
 void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& pc) {
 
@@ -1402,6 +1465,31 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
     return;
   }
 
+  if (this->offline_) {
+    // Offline: the metrics inline (live: a detached thread that races with setAdaptiveParams); this scan's source
+    // covariances while the pending submap is still being built (they do not depend on each other); then, when that
+    // submap is due (offline_submap_lag scans after its build started), wait for it, however long the build takes:
+    // every run registers each scan against the same submap.
+    this->computeMetrics();
+    this->setInputSource();
+    ++this->offline_scan_;
+    const double waiting = offline_clock();
+    const bool due = !this->submap_future.valid() || this->offline_scan_ - this->offline_build_scan_ >= this->offline_submap_lag_;
+    if (due && this->submap_future.valid()) {
+      this->submap_future.wait();
+    }
+    this->offline_submap_due_ = due;
+    {
+      std::lock_guard<std::mutex> lock(this->offline_times_mutex_);
+      this->offline_times_.wait += offline_clock() - waiting;
+    }
+    if (this->offline_build_error_) {
+      std::rethrow_exception(this->offline_build_error_);
+    }
+    if (this->adaptive_params_) {
+      this->setAdaptiveParams();
+    }
+  } else {
   // Compute Metrics
   this->metrics_thread = std::thread( &dlio::OdomNode::computeMetrics, this );
   this->metrics_thread.detach();
@@ -1413,14 +1501,19 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
 
   // Set new frame as input source
   this->setInputSource();
+  }
 
   // Set initial frame as first keyframe
   if (this->keyframes.size() == 0) {
     this->initializeInputTarget();
     this->main_loop_running = false;
+    this->offline_build_scan_ = this->offline_scan_;
+    this->offline_build_keyframes_ = this->keyframes.size();
+    this->offline_build_alpha_ = this->keyframe_thresh_dist_;
     this->submap_future =
-      std::async( std::launch::async, &dlio::OdomNode::buildKeyframesAndSubmap, this, this->state );
+      std::async( std::launch::async, this->offline_ ? &dlio::OdomNode::offlineBuild : &dlio::OdomNode::buildKeyframesAndSubmap, this, this->state );
     this->submap_future.wait(); // wait until completion
+    this->offline_build_scan_ = this->offline_scan_ - this->offline_submap_lag_;  // offline: used at the next scan
     return;
   }
 
@@ -1433,8 +1526,11 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   // Build keyframe normals and submap if needed (and if we're not already waiting)
   if (this->new_submap_is_ready) {
     this->main_loop_running = false;
+    this->offline_build_scan_ = this->offline_scan_;
+    this->offline_build_keyframes_ = this->keyframes.size();
+    this->offline_build_alpha_ = this->keyframe_thresh_dist_;
     this->submap_future =
-      std::async( std::launch::async, &dlio::OdomNode::buildKeyframesAndSubmap, this, this->state );
+      std::async( std::launch::async, this->offline_ ? &dlio::OdomNode::offlineBuild : &dlio::OdomNode::buildKeyframesAndSubmap, this, this->state );
   } else {
     lock.lock();
     this->main_loop_running = false;
@@ -1488,6 +1584,12 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   
   if (this->inputBagPath_ != ""){
     if (pc->header.stamp.toSec() == this->lastPossibleMsgTime_.toSec()) { 
+
+      if (this->offline_) {
+        std::cout << "\033[33m" << "Last possible Pointcloud message time reached (offline)." << "\033[0m" << std::endl;
+        this->offline_finished_ = true;
+        return;
+      }
 
       const ros::WallTime first{ros::WallTime::now() + ros::WallDuration(2.0)};
       ros::WallTime::sleepUntil(first);
@@ -1688,6 +1790,12 @@ void dlio::OdomNode::callbackImu(const sensor_msgs::Imu::ConstPtr& imu_raw) {
     
     if (imu->header.stamp.toSec() == this->lastPossibleIMUMsgTime_.toSec()) { 
 
+      if (this->offline_) {
+        std::cout << "\033[33m" << "Last possible IMU message time reached (offline)." << "\033[0m" << std::endl;
+        this->offline_finished_ = true;
+        return;
+      }
+
       const ros::WallTime first{ros::WallTime::now() + ros::WallDuration(2.0)};
       ros::WallTime::sleepUntil(first);
 
@@ -1701,10 +1809,47 @@ void dlio::OdomNode::callbackImu(const sensor_msgs::Imu::ConstPtr& imu_raw) {
 
 }
 
+std::string dlio::OdomNode::offlineTimes() {
+  std::lock_guard<std::mutex> lock(this->offline_times_mutex_);
+  const OfflineTimes& t = this->offline_times_;
+  std::ostringstream text;
+  text << std::fixed << std::setprecision(0) << "per scan " << 1e3 * t.scan / std::max(1L, t.scans) << " ms (waiting for the submap "
+       << 1e3 * t.wait / std::max(1L, t.scans) << "); per submap build: keyframe selection " << 1e3 * t.hulls / std::max(1L, t.builds)
+       << " ms, concatenation " << 1e3 * t.concat / std::max(1L, t.builds) << ", kd-tree " << 1e3 * t.kdtree / std::max(1L, t.builds);
+  this->offline_times_ = OfflineTimes();
+  return text.str();
+}
+
+void dlio::OdomNode::offlineImu(const sensor_msgs::Imu::ConstPtr& imu) {
+  this->callbackImu(imu);
+}
+
+void dlio::OdomNode::offlineCloud(const sensor_msgs::PointCloud2ConstPtr& pc) {
+  const double started = offline_clock();
+  try {
+    this->callbackPointCloud(pc);
+  } catch (const OfflineEndOfData&) {
+    std::cout << "\033[33m" << "Scan at " << std::fixed << std::setprecision(6) << pc->header.stamp.toSec()
+              << " needs IMU data beyond the end of the bag: not processed (as live)." << "\033[0m" << std::endl;
+    this->offline_finished_ = true;
+    return;
+  }
+  std::lock_guard<std::mutex> lock(this->offline_times_mutex_);
+  this->offline_times_.scan += offline_clock() - started;
+  ++this->offline_times_.scans;
+}
+
+double dlio::OdomNode::latestImuStamp() {
+  std::lock_guard<std::mutex> lock(this->mtx_imu);
+  return this->imu_buffer.empty() ? -1.0e300 : this->imu_buffer.front().stamp;
+}
+
 void dlio::OdomNode::getNextPose() {
 
   // Check if the new submap is ready to be used
-  this->new_submap_is_ready = (this->submap_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+  // (offline: when due, not when done, so the same submap serves the same scan in every run)
+  this->new_submap_is_ready = this->offline_ ? this->offline_submap_due_
+                                             : (this->submap_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
 
   if (this->new_submap_is_ready && this->submap_hasChanged) {
 
@@ -1753,9 +1898,18 @@ bool dlio::OdomNode::imuMeasFromTimeRange(double start_time, double end_time,
                                           boost::circular_buffer<ImuMeas>::reverse_iterator& end_imu_it) {
 
   if (this->imu_buffer.empty() || this->imu_buffer.front().stamp < end_time) {
+    if (this->offline_) {
+      // Offline: the IMU messages the live subscriber would deliver while this callback waits are fed from the bag,
+      // in recording order, until one reaches end_time. No such message left: the live node would wait until its
+      // shutdown and never finish this scan, so this scan is abandoned.
+      if (!this->imu_feeder_ || !this->imu_feeder_(end_time)) {
+        throw OfflineEndOfData();
+      }
+    } else {
     // Wait for the latest IMU data
     std::unique_lock<decltype(this->mtx_imu)> lock(this->mtx_imu);
     this->cv_imu_stamp.wait(lock, [this, &end_time]{ return this->imu_buffer.front().stamp >= end_time; });
+    }
   }
 
   auto imu_it = this->imu_buffer.begin();
@@ -2223,6 +2377,9 @@ void dlio::OdomNode::computeConcaveHull() {
   lock.unlock();
 
   // calculate the concave hull of the point cloud
+  if (this->offline_) {
+    this->concave_hull.setAlpha(this->offline_build_alpha_);
+  }
   this->concave_hull.setInputCloud(cloud);
 
   // get the indices of the keyframes on the concave hull
@@ -2318,6 +2475,8 @@ void dlio::OdomNode::updateKeyframes() {
     this->keyframes.push_back(std::make_pair(std::make_pair(this->lidarPose.p, this->lidarPose.q), this->current_scan));
     this->keyframe_timestamps.push_back(this->scan_header_stamp);
     this->keyframe_normals.push_back(this->gicp.getSourceCovariances());
+    this->keyframe_normals3.push_back(nullptr);
+    this->keyframe_points4.push_back(nullptr);
     this->keyframe_transformations.push_back(this->T_corr);
     lock.unlock();
 
@@ -2328,6 +2487,8 @@ void dlio::OdomNode::updateKeyframes() {
     this->keyframes.push_back(std::make_pair(std::make_pair(this->lidarPose.p, this->lidarPose.q), this->current_scan));
     this->keyframe_timestamps.push_back(this->scan_header_stamp);
     this->keyframe_normals.push_back(this->gicp.getSourceCovariances());
+    this->keyframe_normals3.push_back(nullptr);
+    this->keyframe_points4.push_back(nullptr);
     this->keyframe_transformations.push_back(this->T_corr);
     lock.unlock();
 
@@ -2356,8 +2517,11 @@ void dlio::OdomNode::setAdaptiveParams() {
 
   this->gicp.setMaxCorrespondenceDistance(den);
 
-  // Concave hull alpha
+  // Concave hull alpha (offline: the build sets it, from offline_build_alpha_, so a build running beside later scans
+  // keeps the alpha of the scan it started after)
+  if (!this->offline_) {
   this->concave_hull.setAlpha(this->keyframe_thresh_dist_);
+  }
 
 }
 
@@ -2390,6 +2554,8 @@ void dlio::OdomNode::pushSubmapIndices(std::vector<float> dists, int k, std::vec
 }
 
 void dlio::OdomNode::buildSubmap(State vehicle_state) {
+  const double build_started = offline_clock();
+  double concat_started = build_started, kdtree_started = build_started;
 
   // clear vector of keyframe indices to use for submap
   this->submap_kf_idx_curr.clear();
@@ -2423,7 +2589,7 @@ void dlio::OdomNode::buildSubmap(State vehicle_state) {
   this->pushSubmapIndices(convex_ds, this->submap_kcv_, this->keyframe_convex);
 
   // get concave hull indices
-  this->computeConcaveHull();
+  this->computeConcaveHull();  // not beside the convex hull: PCL's qhull keeps global state
 
   // get distances for each keyframe on concave hull
   std::vector<float> concave_ds;
@@ -2450,10 +2616,76 @@ void dlio::OdomNode::buildSubmap(State vehicle_state) {
     // Pause to prevent stealing resources from the main loop if it is running.
     this->pauseSubmapBuildIfNeeded();
 
+    concat_started = offline_clock();
     // reinitialize submap cloud and normals
     pcl::PointCloud<PointType>::Ptr submap_cloud_ (boost::make_shared<pcl::PointCloud<PointType>>());
     std::shared_ptr<nano_gicp::CovarianceList> submap_normals_ (std::make_shared<nano_gicp::CovarianceList>());
 
+    if (this->offline_) {
+      // The same concatenation (PCL's operator+= and vector insert in keyframe order), into buffers sized once and
+      // filled per keyframe in parallel; compact covariances are expanded back to 4x4 with a zero 4th row and column.
+      std::vector<pcl::PointCloud<PointType>::ConstPtr> clouds;
+      std::vector<std::shared_ptr<const OfflineKeyframePoints>> points4;
+      std::vector<std::shared_ptr<const nano_gicp::CovarianceList>> full;
+      std::vector<std::shared_ptr<const std::vector<Eigen::Matrix3d>>> compact;
+      lock.lock();
+      for (auto k : this->submap_kf_idx_curr) {
+        clouds.push_back(this->keyframes[k].second);
+        points4.push_back(this->keyframe_points4[k]);
+        full.push_back(this->keyframe_normals[k]);
+        compact.push_back(this->keyframe_normals3[k]);
+      }
+      lock.unlock();
+      std::vector<size_t> offset(clouds.size() + 1, 0);
+      for (size_t i = 0; i < clouds.size(); ++i) {
+        const size_t n_pts = points4[i] ? points4[i]->xyzw.size() : (clouds[i] ? clouds[i]->points.size() : 0);
+        const size_t n_cov = compact[i] ? compact[i]->size() : (full[i] ? full[i]->size() : 0);
+        if (n_cov != n_pts || (!points4[i] && !clouds[i])) {
+          throw std::runtime_error("DLIO offline: keyframe cloud and covariance counts differ");
+        }
+        offset[i + 1] = offset[i] + n_pts;
+      }
+      submap_cloud_->points.resize(offset.back());
+      submap_normals_->resize(offset.back());
+      auto submap_xyzw = std::make_shared<std::vector<std::array<float, 4>>>(offset.back());
+#pragma omp parallel for num_threads(this->offline_build_threads_) schedule(static, 1)
+      for (int i = 0; i < static_cast<int>(clouds.size()); ++i) {
+        if (points4[i]) {
+          auto pt = submap_cloud_->points.begin() + offset[i];
+          std::copy(points4[i]->xyzw.begin(), points4[i]->xyzw.end(), submap_xyzw->begin() + offset[i]);
+          for (const auto& q : points4[i]->xyzw) {
+            pt->data[0] = q[0]; pt->data[1] = q[1]; pt->data[2] = q[2]; pt->data[3] = q[3];
+            pt->intensity = 0.f; pt->tag = 0; pt->line = 0; pt->timestamp = 0.;  // not read by registration
+            ++pt;
+          }
+        } else {
+          std::copy(clouds[i]->points.begin(), clouds[i]->points.end(), submap_cloud_->points.begin() + offset[i]);
+          auto xyzw = submap_xyzw->begin() + offset[i];
+          for (const auto& q : clouds[i]->points) {
+            *xyzw++ = {q.data[0], q.data[1], q.data[2], q.data[3]};
+          }
+        }
+        auto out = submap_normals_->begin() + offset[i];
+        if (compact[i]) {
+          for (const auto& c : *compact[i]) {
+            Eigen::Matrix4d m = Eigen::Matrix4d::Zero();
+            m.topLeftCorner<3, 3>() = c;
+            *out++ = m;
+          }
+        } else {
+          std::copy(full[i]->begin(), full[i]->end(), out);
+        }
+      }
+      for (size_t i = 0; i < clouds.size(); ++i) {
+        const std::uint64_t stamp = points4[i] ? points4[i]->stamp : clouds[i]->header.stamp;
+        const bool dense = points4[i] ? points4[i]->is_dense : clouds[i]->is_dense;
+        submap_cloud_->header.stamp = std::max(submap_cloud_->header.stamp, stamp);
+        submap_cloud_->is_dense = submap_cloud_->is_dense && dense;
+      }
+      submap_cloud_->width = static_cast<std::uint32_t>(submap_cloud_->points.size());
+      submap_cloud_->height = 1;
+      this->offline_submap_xyzw_ = submap_xyzw;
+    } else {
     for (auto k : this->submap_kf_idx_curr) {
 
       // create current submap cloud
@@ -2465,6 +2697,7 @@ void dlio::OdomNode::buildSubmap(State vehicle_state) {
       submap_normals_->insert( std::end(*submap_normals_),
           std::begin(*(this->keyframe_normals[k])), std::end(*(this->keyframe_normals[k])) );
     }
+    }
 
     this->submap_cloud = submap_cloud_;
     this->submap_normals = submap_normals_;
@@ -2472,7 +2705,17 @@ void dlio::OdomNode::buildSubmap(State vehicle_state) {
     // Pause to prevent stealing resources from the main loop if it is running.
     this->pauseSubmapBuildIfNeeded();
 
+    if (this->offline_) {
+      kdtree_started = offline_clock();
+      this->gicp_temp.setInputTargetCompact(this->submap_cloud, this->offline_submap_xyzw_);
+      std::lock_guard<std::mutex> lock(this->offline_times_mutex_);
+      this->offline_times_.hulls += concat_started - build_started;
+      this->offline_times_.concat += kdtree_started - concat_started;
+      this->offline_times_.kdtree += offline_clock() - kdtree_started;
+      ++this->offline_times_.builds;
+    } else {
     this->gicp_temp.setInputTarget(this->submap_cloud);
+    }
     this->submap_kdtree = this->gicp_temp.target_kdtree_;
 
     this->submap_kf_idx_prev = this->submap_kf_idx_curr;
@@ -2484,7 +2727,9 @@ void dlio::OdomNode::buildKeyframesAndSubmap(State vehicle_state) {
   // transform the new keyframe(s) and associated covariance list(s)
     std::unique_lock<decltype(this->keyframes_mutex)> lock(this->keyframes_mutex);
 
-  for (int i = this->num_processed_keyframes; i < this->keyframes.size(); i++) {
+  // offline: only the keyframes there were when this build started (later scans add keyframes beside it); live: also
+  // those added meanwhile, as before
+  for (int i = this->num_processed_keyframes; i < (this->offline_ ? this->offline_build_keyframes_ : this->keyframes.size()); i++) {
     pcl::PointCloud<PointType>::ConstPtr raw_keyframe = this->keyframes[i].second;
     std::shared_ptr<const nano_gicp::CovarianceList> raw_covariances = this->keyframe_normals[i];
     Eigen::Matrix4f T = this->keyframe_transformations[i];
@@ -2495,15 +2740,41 @@ void dlio::OdomNode::buildKeyframesAndSubmap(State vehicle_state) {
     pcl::PointCloud<PointType>::Ptr transformed_keyframe (boost::make_shared<pcl::PointCloud<PointType>>());
     pcl::transformPointCloud (*raw_keyframe, *transformed_keyframe, T);
 
-    std::shared_ptr<nano_gicp::CovarianceList> transformed_covariances (std::make_shared<nano_gicp::CovarianceList>(raw_covariances->size()));
+    std::shared_ptr<OfflineKeyframePoints> points4;
+    if (this->offline_ && this->offline_compact_ && !this->isMapGenerationEnabled_) {
+      points4 = std::make_shared<OfflineKeyframePoints>();
+      points4->xyzw.resize(transformed_keyframe->points.size());
+      for (size_t j = 0; j < transformed_keyframe->points.size(); ++j) {
+        const PointType& q = transformed_keyframe->points[j];
+        points4->xyzw[j] = {q.data[0], q.data[1], q.data[2], q.data[3]};
+      }
+      points4->stamp = transformed_keyframe->header.stamp;
+      points4->is_dense = transformed_keyframe->is_dense;
+    }
+
+    std::shared_ptr<nano_gicp::CovarianceList> transformed_covariances;
+    std::shared_ptr<std::vector<Eigen::Matrix3d>> compact_covariances;
+    if (this->offline_ && this->offline_compact_) {
+      // The same product as below, kept as its 3x3 block (the 4th row and column are zero)
+      compact_covariances = std::make_shared<std::vector<Eigen::Matrix3d>>(raw_covariances->size());
+      for (size_t j = 0; j < raw_covariances->size(); ++j) {
+        const Eigen::Matrix4d cov = (*raw_covariances)[j];
+        const Eigen::Matrix4d full = Td * cov * Td.transpose();
+        (*compact_covariances)[j] = full.topLeftCorner<3, 3>();
+      }
+    } else {
+    transformed_covariances = std::make_shared<nano_gicp::CovarianceList>(raw_covariances->size());
     std::transform(raw_covariances->begin(), raw_covariances->end(), transformed_covariances->begin(),
                    [&Td](Eigen::Matrix4d cov) { return Td * cov * Td.transpose(); });
+    }
 
     ++this->num_processed_keyframes;
 
     lock.lock();
-    this->keyframes[i].second = transformed_keyframe;
-    this->keyframe_normals[i] = transformed_covariances;
+    this->keyframes[i].second = points4 ? nullptr : transformed_keyframe;  // offline + compact: points4 instead
+    this->keyframe_points4[i] = points4;
+    this->keyframe_normals[i] = transformed_covariances;  // offline + compact: nullptr (the raw list is freed)
+    this->keyframe_normals3[i] = compact_covariances;
 
     if (this->isMapGenerationEnabled_){
       this->publish_keyframe_thread = std::thread( &dlio::OdomNode::publishKeyframe, this, this->keyframes[i], this->keyframe_timestamps[i] );
@@ -2519,7 +2790,18 @@ void dlio::OdomNode::buildKeyframesAndSubmap(State vehicle_state) {
   this->buildSubmap(vehicle_state);
 }
 
+void dlio::OdomNode::offlineBuild(State vehicle_state) {
+  try {
+    this->buildKeyframesAndSubmap(vehicle_state);
+  } catch (...) {
+    this->offline_build_error_ = std::current_exception();
+  }
+}
+
 void dlio::OdomNode::pauseSubmapBuildIfNeeded() {
+  if (this->offline_) {
+    return;  // offline: the scan waits for the build, the build never waits for the scan
+  }
   std::unique_lock<decltype(this->main_loop_running_mutex)> lock(this->main_loop_running_mutex);
   this->submap_build_cv.wait(lock, [this]{ return !this->main_loop_running; });
 }

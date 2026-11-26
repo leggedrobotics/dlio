@@ -96,6 +96,8 @@ public:
   virtual void setInputSource(const PointCloudSourceConstPtr& cloud) override;
   virtual void setSourceCovariances(const std::shared_ptr<const CovarianceList>& covs);
   virtual void setInputTarget(const PointCloudTargetConstPtr& cloud) override;
+  // GrandTour offline: setInputTarget with the kd-tree built over xyzw, a compact copy of cloud's points
+  void setInputTargetCompact(const PointCloudTargetConstPtr& cloud, const std::shared_ptr<const std::vector<std::array<float, 4>>>& xyzw);
   virtual void setTargetCovariances(const std::shared_ptr<const CovarianceList>& covs);
 
   virtual void registerInputSource(const PointCloudSourceConstPtr& cloud);

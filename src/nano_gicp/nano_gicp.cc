@@ -161,6 +161,20 @@ void NanoGICP<PointSource, PointTarget>::setInputTarget(const PointCloudTargetCo
 }
 
 template <typename PointSource, typename PointTarget>
+void NanoGICP<PointSource, PointTarget>::setInputTargetCompact(const PointCloudTargetConstPtr& cloud, const std::shared_ptr<const std::vector<std::array<float, 4>>>& xyzw) {
+  if (target_ == cloud) {
+    return;
+  }
+  pcl::Registration<PointSource, PointTarget, Scalar>::setInputTarget(cloud);
+
+  std::shared_ptr<nanoflann::KdTreeFLANN<PointTarget>> target_kdtree = std::make_shared<nanoflann::KdTreeFLANN<PointTarget>>();
+  target_kdtree->setInputCloud(cloud, xyzw);
+  target_kdtree_ = target_kdtree;
+
+  target_covs_.reset();
+}
+
+template <typename PointSource, typename PointTarget>
 void NanoGICP<PointSource, PointTarget>::setSourceCovariances(const std::shared_ptr<const CovarianceList>& covs) {
   source_covs_ = covs;
 }
@@ -256,7 +270,14 @@ double NanoGICP<PointSource, PointTarget>::linearize(const Eigen::Isometry3d& tr
     bs[i].setZero();
   }
 
+#ifdef NANO_GICP_DETERMINISTIC
+  // GrandTour offline: fixed iteration-to-thread assignment and per-thread sums added in thread order, so the result
+  // does not depend on thread timing (guided schedules and OpenMP reductions add in completion order).
+  std::vector<double> sum_errors_t(num_threads_, 0.0);
+#pragma omp parallel for num_threads(num_threads_) schedule(static)
+#else
 #pragma omp parallel for num_threads(num_threads_) reduction(+ : sum_errors) schedule(guided, 8)
+#endif
   for (int i = 0; i < input_->size(); i++) {
     int target_index = correspondences_[i];
     if (target_index < 0) {
@@ -270,7 +291,11 @@ double NanoGICP<PointSource, PointTarget>::linearize(const Eigen::Isometry3d& tr
     const Eigen::Vector4d transed_mean_A = trans * mean_A;
     const Eigen::Vector4d error = mean_B - transed_mean_A;
 
+#ifdef NANO_GICP_DETERMINISTIC
+    sum_errors_t[omp_get_thread_num()] += error.transpose() * mahalanobis_[i] * error;
+#else
     sum_errors += error.transpose() * mahalanobis_[i] * error;
+#endif
 
     if (H == nullptr || b == nullptr) {
       continue;
@@ -289,6 +314,11 @@ double NanoGICP<PointSource, PointTarget>::linearize(const Eigen::Isometry3d& tr
     bs[omp_get_thread_num()] += bi;
   }
 
+#ifdef NANO_GICP_DETERMINISTIC
+  for (int i = 0; i < num_threads_; i++) {
+    sum_errors += sum_errors_t[i];
+  }
+#endif
   if (H && b) {
     H->setZero();
     b->setZero();
@@ -305,7 +335,12 @@ template <typename PointSource, typename PointTarget>
 double NanoGICP<PointSource, PointTarget>::compute_error(const Eigen::Isometry3d& trans) {
   double sum_errors = 0.0;
 
+#ifdef NANO_GICP_DETERMINISTIC
+  std::vector<double> sum_errors_t(num_threads_, 0.0);
+#pragma omp parallel for num_threads(num_threads_) schedule(static)
+#else
 #pragma omp parallel for num_threads(num_threads_) reduction(+ : sum_errors) schedule(guided, 8)
+#endif
   for (int i = 0; i < input_->size(); i++) {
     int target_index = correspondences_[i];
     if (target_index < 0) {
@@ -319,9 +354,18 @@ double NanoGICP<PointSource, PointTarget>::compute_error(const Eigen::Isometry3d
     const Eigen::Vector4d transed_mean_A = trans * mean_A;
     const Eigen::Vector4d error = mean_B - transed_mean_A;
 
+#ifdef NANO_GICP_DETERMINISTIC
+    sum_errors_t[omp_get_thread_num()] += error.transpose() * mahalanobis_[i] * error;
+#else
     sum_errors += error.transpose() * mahalanobis_[i] * error;
+#endif
   }
 
+#ifdef NANO_GICP_DETERMINISTIC
+  for (int i = 0; i < num_threads_; i++) {
+    sum_errors += sum_errors_t[i];
+  }
+#endif
   return sum_errors;
 }
 
@@ -336,14 +380,23 @@ bool NanoGICP<PointSource, PointTarget>::calculate_covariances(
   covariances.resize(cloud->size());
   float sum_k_sq_distances = 0.0;
 
+#ifdef NANO_GICP_DETERMINISTIC
+  std::vector<float> sum_k_sq_distances_t(num_threads_, 0.0f);
+#pragma omp parallel for num_threads(num_threads_) schedule(static)
+#else
 #pragma omp parallel for num_threads(num_threads_) schedule(guided, 8) reduction(+:sum_k_sq_distances)
+#endif
   for (int i = 0; i < cloud->size(); i++) {
     std::vector<int> k_indices;
     std::vector<float> k_sq_distances;
     kdtree.nearestKSearch(cloud->at(i), k_correspondences_, k_indices, k_sq_distances);
 
     const int normalization = ((k_correspondences_ - 1) * (2 + k_correspondences_)) / 2;
+#ifdef NANO_GICP_DETERMINISTIC
+    sum_k_sq_distances_t[omp_get_thread_num()] += std::accumulate(k_sq_distances.begin()+1, k_sq_distances.end(), 0.0) / normalization;
+#else
     sum_k_sq_distances += std::accumulate(k_sq_distances.begin()+1, k_sq_distances.end(), 0.0) / normalization;
+#endif
 
     Eigen::Matrix<double, 4, -1> neighbors(4, k_correspondences_);
     for (int j = 0; j < k_indices.size(); j++) {
@@ -386,6 +439,11 @@ bool NanoGICP<PointSource, PointTarget>::calculate_covariances(
     }
   }
 
+#ifdef NANO_GICP_DETERMINISTIC
+  for (int i = 0; i < num_threads_; i++) {
+    sum_k_sq_distances += sum_k_sq_distances_t[i];
+  }
+#endif
   density = sum_k_sq_distances / cloud->size();
 
   return true;

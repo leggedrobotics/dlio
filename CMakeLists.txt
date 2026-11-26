@@ -102,11 +102,25 @@ add_library(nano_gicp STATIC
 )
 target_link_libraries(nano_gicp ${PCL_LIBRARIES} ${OpenMP_LIBS} nanoflann)
 
+# GrandTour offline: the same library with deterministic parallel sums (NANO_GICP_DETERMINISTIC), for dlio_offline_node
+add_library(nano_gicp_det STATIC
+  src/nano_gicp/lsq_registration.cc
+  src/nano_gicp/nano_gicp.cc
+)
+target_compile_definitions(nano_gicp_det PRIVATE NANO_GICP_DETERMINISTIC)
+target_link_libraries(nano_gicp_det ${PCL_LIBRARIES} ${OpenMP_LIBS} nanoflann)
+
 # Odometry Node
 add_executable(dlio_odom_node src/dlio/odom_node.cc src/dlio/odom.cc)
 # add_dependencies(dlio_odom_node ${catkin_EXPORTED_TARGETS} ${PROJECT_NAME}_generate_messages_cpp)
 target_compile_options(dlio_odom_node PRIVATE ${OpenMP_FLAGS})
 target_link_libraries(dlio_odom_node ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${OpenMP_LIBS} Threads::Threads nano_gicp)
+
+# Offline runner (bag-driven, deterministic): see src/dlio/dlio_offline_node.cc
+add_executable(dlio_offline_node src/dlio/dlio_offline_node.cc src/dlio/odom.cc)
+# add_dependencies(dlio_offline_node ${catkin_EXPORTED_TARGETS} ${PROJECT_NAME}_generate_messages_cpp)
+target_compile_options(dlio_offline_node PRIVATE ${OpenMP_FLAGS})
+target_link_libraries(dlio_offline_node ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${OpenMP_LIBS} Threads::Threads nano_gicp_det)
 
 # Mapping Node
 add_executable (dlio_map_node src/dlio/map_node.cc src/dlio/map.cc)

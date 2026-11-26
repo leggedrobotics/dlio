@@ -50,6 +50,9 @@
 #include <pcl/kdtree/kdtree_flann.h>
 
 #include "nano_gicp/nanoflann.h"
+#include <array>
+#include <memory>
+#include <vector>
 
 namespace nanoflann
 {
@@ -75,6 +78,9 @@ public:
   void  setSortedResults (bool sorted);
 
   void setInputCloud (const PointCloudConstPtr &cloud, const IndicesConstPtr &indices = IndicesConstPtr ());
+  /** GrandTour offline: the tree over xyzw, a compact copy of cloud's x, y, z (same order and values), so building and
+   * searching read 16 instead of sizeof(PointT) bytes a point. Same tree and same answers as setInputCloud(cloud). */
+  void setInputCloud (const PointCloudConstPtr &cloud, const std::shared_ptr<const std::vector<std::array<float, 4>>> &xyzw);
 
   inline PointCloudConstPtr getInputCloud() const { return _adaptor.pcl; }
 
@@ -95,6 +101,7 @@ protected:
     template <class BBOX> bool kdtree_get_bbox(BBOX&) const { return false; }
     PointCloudConstPtr pcl;
     IndicesConstPtr indices;
+    std::shared_ptr<const std::vector<std::array<float, 4>>> xyzw;  // GrandTour: read instead of pcl when set
   };
 
   typedef nanoflann::KDTreeSingleIndexAdaptor<
@@ -134,6 +141,20 @@ void KdTreeFLANN<PointT>::setInputCloud(const KdTreeFLANN::PointCloudConstPtr &c
 {
   _adaptor.pcl = cloud;
   _adaptor.indices = indices;
+  _adaptor.xyzw.reset();
+  _kdtree.buildIndex();
+}
+
+template<typename PointT> inline
+void KdTreeFLANN<PointT>::setInputCloud(const KdTreeFLANN::PointCloudConstPtr &cloud,
+                                        const std::shared_ptr<const std::vector<std::array<float, 4>>> &xyzw)
+{
+  if (!xyzw || !cloud || xyzw->size() != cloud->points.size()) {
+    throw std::runtime_error("KdTreeFLANN: the compact points do not match the cloud");
+  }
+  _adaptor.pcl = cloud;
+  _adaptor.indices.reset();
+  _adaptor.xyzw = xyzw;
   _kdtree.buildIndex();
 }
 
@@ -177,12 +198,14 @@ int KdTreeFLANN<PointT>::radiusSearch(const PointT &point, double radius,
 template<typename PointT> inline
 size_t KdTreeFLANN<PointT>::PointCloud_Adaptor::kdtree_get_point_count() const {
   if( indices ) return indices->size();
+  if( xyzw ) return xyzw->size();
   if( pcl)  return pcl->points.size();
   return 0;
 }
 
 template<typename PointT> inline
 float KdTreeFLANN<PointT>::PointCloud_Adaptor::kdtree_get_pt(const size_t idx, int dim) const{
+  if (xyzw) return dim < 3 ? (*xyzw)[idx][dim] : 0.0f;
   const PointT& p = ( indices ) ? pcl->points[(*indices)[idx]] : pcl->points[idx];
   if (dim==0) return p.x;
   else if (dim==1) return p.y;
